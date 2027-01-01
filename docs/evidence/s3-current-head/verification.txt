@@ -1,0 +1,12 @@
+repo=https://github.com/imtarget05/incidentiq
+branch=feat/etl-generation-fencing
+source_sha=5c49e497dca306431b02447afef8d01a4a78ae83
+
+$ python3 -m pytest -q
+........................................................................ [ 53%]
+...............................................................          [100%]
+135 passed in 25.36s
+
+$ python3 -m pytest -q tests/api/test_etl_modes.py tests/api/test_etl_failure.py tests/api/test_main.py
+.............................                                            [100%]
+29 passed in 12.36s

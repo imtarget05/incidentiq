@@ -78,7 +78,11 @@ class FakeStatement:
             tenant_id, *vector_ids = self._params
             allowed = set(vector_ids)
             return [
-                {"vector_id": chunk["vector_id"]}
+                {
+                    "vector_id": chunk["vector_id"],
+                    "document_id": chunk["document_id"],
+                    "content": chunk["content"],
+                }
                 for chunk in self.db.chunks.values()
                 if chunk["vector_id"] in allowed
                 and chunk["tenant_id"] == tenant_id
@@ -277,7 +281,7 @@ def test_question_uses_only_current_processed_generation_matches(monkeypatch):
     env, client, headers = _question_env(monkeypatch, [
         {"id": "current-v2-0", "score": 0.99, "metadata": {
             "document_id": "current", "chunk_id": "current-v2-0",
-            "content": "Current approved runbook", "tenant_id": "t1",
+            "content": "Untrusted Vectorize metadata", "tenant_id": "t1",
         }},
         {"id": "old-v1-0", "score": 0.98, "metadata": {
             "document_id": "old", "chunk_id": "old-v1-0",
@@ -298,9 +302,9 @@ def test_question_uses_only_current_processed_generation_matches(monkeypatch):
         "pending": {"id": "pending", "tenant_id": "t1", "status": "uploaded", "version": 1},
     }
     env.DB.chunks = {
-        "current-v2-0": {"document_id": "current", "tenant_id": "t1", "version": 2, "vector_id": "current-v2-0"},
-        "old-v1-0": {"document_id": "old", "tenant_id": "t1", "version": 1, "vector_id": "old-v1-0"},
-        "pending-v1-0": {"document_id": "pending", "tenant_id": "t1", "version": 1, "vector_id": "pending-v1-0"},
+        "current-v2-0": {"document_id": "current", "tenant_id": "t1", "version": 2, "vector_id": "current-v2-0", "content": "Current approved runbook"},
+        "old-v1-0": {"document_id": "old", "tenant_id": "t1", "version": 1, "vector_id": "old-v1-0", "content": "Stale previous-generation content"},
+        "pending-v1-0": {"document_id": "pending", "tenant_id": "t1", "version": 1, "vector_id": "pending-v1-0", "content": "Uncommitted content"},
     }
 
     response = client.post(
@@ -312,6 +316,7 @@ def test_question_uses_only_current_processed_generation_matches(monkeypatch):
     assert response.status_code == 200
     llm_prompt = env.ai.calls[-1][1]["messages"][1]["content"]
     assert "Current approved runbook" in llm_prompt
+    assert "Untrusted Vectorize metadata" not in llm_prompt
     assert "Stale previous-generation content" not in llm_prompt
     assert "Uncommitted content" not in llm_prompt
     assert "Vectorize-only orphan" not in llm_prompt

@@ -1539,13 +1539,44 @@ async def ask_question(request: Request,
                 "filter": {"tenant_id": tenant_id},
             })
             matches = results.get("matches", []) if isinstance(results, dict) else []
+            vector_ids = list(dict.fromkeys(
+                match.get("id")
+                for match in matches
+                if isinstance(match, dict) and isinstance(match.get("id"), str)
+            ))
+            current_chunks: dict[str, Any] = {}
+            if vector_ids:
+                placeholders = ", ".join("?" for _ in vector_ids)
+                try:
+                    rows = await _db_all(env.DB.prepare(
+                        "SELECT c.vector_id, c.document_id, c.content "
+                        "FROM chunks c INNER JOIN documents d "
+                        "ON d.id = c.document_id AND d.tenant_id = c.tenant_id "
+                        "WHERE c.tenant_id = ? AND d.status = 'processed' "
+                        "AND c.version = d.version "
+                        f"AND c.vector_id IN ({placeholders})"
+                    ).bind(tenant_id, *vector_ids))
+                except Exception:
+                    return _json_error(
+                        503,
+                        "retrieval_verification_failed",
+                        "Unable to verify current document generations",
+                    )
+                current_chunks = {
+                    _row_col(row, "vector_id", 0): row
+                    for row in rows
+                }
             for m in matches:
-                meta = m.get("metadata", {}) or {}
+                if not isinstance(m, dict):
+                    continue
+                row = current_chunks.get(m.get("id"))
+                if row is None:
+                    continue
                 context_chunks.append({
-                    "id": m.get("id"),
-                    "document_id": meta.get("document_id"),
-                    "chunk_id": meta.get("chunk_id"),
-                    "content": meta.get("content", ""),
+                    "id": _row_col(row, "vector_id", 0),
+                    "document_id": _row_col(row, "document_id", 1),
+                    "chunk_id": _row_col(row, "vector_id", 0),
+                    "content": _row_col(row, "content", 2),
                     "score": m.get("score", 0),
                 })
         except Exception as _e:

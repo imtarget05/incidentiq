@@ -89,6 +89,8 @@ class FakeStatement:
     def _doc_by_id_tenant(self):
         doc = self.db.documents.get(self._params[0])
         if doc and doc["tenant_id"] == self._params[1]:
+            if "version" in self.sql:
+                return (doc["id"], doc["tenant_id"], doc.get("version", 1))
             return (doc["id"], doc["tenant_id"])
         return None
 
@@ -108,6 +110,11 @@ class FakeStatement:
     async def first(self):
         sql = self.sql
         p = self._params
+        if "SELECT id, version, status FROM documents" in sql:
+            doc = self.db.documents.get(p[0])
+            if doc and doc["tenant_id"] == p[1] and doc["version"] == p[2] and doc["status"] != "deleting":
+                return {"id": doc["id"], "version": doc["version"], "status": doc["status"]}
+            return None
         if "api_keys" in sql and "tenants" in sql:
             return self._tenant_auth()
         if "content, filename, version" in sql and "documents WHERE id = ?" in sql:
@@ -157,7 +164,7 @@ class FakeStatement:
             return SimpleNamespace()
         if "UPDATE documents SET content" in self.sql:
             doc = self.db.documents.get(p[4])
-            if doc and doc["tenant_id"] == p[5]:
+            if doc and doc["tenant_id"] == p[5] and doc["version"] == p[6]:
                 doc["content"] = p[0]
                 doc["filename"] = p[1] if p[1] else doc["filename"]
                 doc["version"] = p[2]
@@ -165,7 +172,15 @@ class FakeStatement:
                 doc["processed_at"] = None
                 doc["error"] = None
                 doc["uploaded_at"] = p[3]
-            return SimpleNamespace()
+                return SimpleNamespace(meta=SimpleNamespace(changes=1))
+            return SimpleNamespace(meta=SimpleNamespace(changes=0))
+        if "status = 'deleting'" in self.sql or "SET version = ?, status = 'uploaded'" in self.sql:
+            doc = self.db.documents.get(p[1])
+            if doc and doc["tenant_id"] == p[2] and doc["version"] == p[3]:
+                doc["version"] = p[0]
+                doc["status"] = "deleting" if "status = 'deleting'" in self.sql else "uploaded"
+                return SimpleNamespace(meta=SimpleNamespace(changes=1))
+            return SimpleNamespace(meta=SimpleNamespace(changes=0))
         if "DELETE FROM chunks WHERE document_id" in self.sql:
             doc_id = p[0]
             for cid in [c for c, ch in self.db.chunks.items()
@@ -173,16 +188,18 @@ class FakeStatement:
                 del self.db.chunks[cid]
             return SimpleNamespace()
         if "DELETE FROM documents WHERE id = ?" in self.sql:
-            self.db.documents.pop(p[0], None)
+            doc = self.db.documents.get(p[0])
+            if doc and doc["tenant_id"] == p[1] and doc["version"] == p[2]:
+                self.db.documents.pop(p[0], None)
             return SimpleNamespace()
         if "UPDATE documents SET status = 'processed'" in self.sql:
-            doc = self.db.documents.get(p[2])
-            if doc and doc["tenant_id"] == p[3]:
+            doc = self.db.documents.get(p[1])
+            if doc and doc["tenant_id"] == p[2] and doc["version"] == p[3]:
                 doc["status"] = "processed"
                 doc["processed_at"] = p[0]
                 doc["error"] = None
-                doc["version"] = p[1]
-            return SimpleNamespace()
+                return SimpleNamespace(meta=SimpleNamespace(changes=1))
+            return SimpleNamespace(meta=SimpleNamespace(changes=0))
         if "INSERT INTO chunks" in self.sql:
             self.db.chunks[p[0]] = {
                 "id": p[0], "document_id": p[1], "tenant_id": p[2], "content": p[3],
@@ -438,11 +455,13 @@ def test_etl_process_document_creates_chunks_and_vectors():
             self._params = list(p)
             return self
         async def first(self):
+            if "SELECT id, version, status FROM documents" in self.sql:
+                return {"id": self._params[0], "version": self._params[2], "status": "uploaded"}
             return None
         async def all(self):
             return []
         async def run(self):
-            return SimpleNamespace()
+            return SimpleNamespace(meta=SimpleNamespace(changes=1))
     env.DB = StubDB()
 
     import asyncio
@@ -476,6 +495,8 @@ def test_etl_reindex_deletes_old_vectors_before_upsert():
             self._params = list(p)
             return self
         async def first(self):
+            if "SELECT id, version, status FROM documents" in self.sql:
+                return {"id": self._params[0], "version": self._params[2], "status": "uploaded"}
             return None
         async def all(self):
             # return existing chunks with vector_ids to delete
@@ -483,7 +504,7 @@ def test_etl_reindex_deletes_old_vectors_before_upsert():
                 return [["c-old", "vec-old-1"], ["c-old2", "vec-old-2"]]
             return []
         async def run(self):
-            return SimpleNamespace()
+            return SimpleNamespace(meta=SimpleNamespace(changes=1))
     env.DB = StubDB()
 
     import asyncio
@@ -524,11 +545,13 @@ def test_etl_dlq_after_max_retries(monkeypatch):
             self._params = list(p)
             return self
         async def first(self):
+            if "SELECT id, version, status FROM documents" in self.sql:
+                return {"id": self._params[0], "version": self._params[2], "status": "uploaded"}
             return None
         async def all(self):
             return []
         async def run(self):
-            return SimpleNamespace()
+            return SimpleNamespace(meta=SimpleNamespace(changes=1))
     env.DB = StubDB()
 
     import asyncio

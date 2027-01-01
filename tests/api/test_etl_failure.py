@@ -86,6 +86,11 @@ class FakeStatement:
         p = self._params
         if "JOIN api_keys" in sql:
             return {"id": "t1", "name": "Tenant One", "key_hash": self.db.key_hash}
+        if "SELECT id, version, status FROM documents" in sql:
+            doc = self.db.documents.get(p[0])
+            if doc and doc["tenant_id"] == p[1] and doc["version"] == p[2] and doc["status"] != "deleting":
+                return {"id": doc["id"], "version": doc["version"], "status": doc["status"]}
+            return None
         if "idempotency_key" in sql:
             for doc in self.db.documents.values():
                 if doc["idempotency_key"] == p[0] and doc["tenant_id"] == p[1]:
@@ -127,9 +132,11 @@ class FakeStatement:
                 "content": p[3], "vector_id": p[4], "version": p[5],
             }
         elif "status = 'processed'" in sql:
-            doc = self.db.documents.get(p[2])
-            if doc:
+            doc = self.db.documents.get(p[1])
+            if doc and doc["tenant_id"] == p[2] and doc["version"] == p[3]:
                 doc["status"] = "processed"
+                return SimpleNamespace(meta=SimpleNamespace(changes=1))
+            return SimpleNamespace(meta=SimpleNamespace(changes=0))
         elif "INSERT INTO audit_logs" in sql:
             self.db.audit.append(p)
         return SimpleNamespace()
@@ -220,7 +227,7 @@ def test_reindex_aborts_when_vector_cleanup_fails(monkeypatch):
     env.VECTORIZE_INDEX.fail = True
     env.DB.documents["d1"] = {
         "id": "d1", "tenant_id": "t1", "filename": "runbook.md",
-        "content": "old content", "status": "uploaded", "version": 1,
+        "content": "old content", "status": "uploaded", "version": 2,
     }
     env.DB.chunks["old"] = {
         "id": "old", "document_id": "d1", "tenant_id": "t1",

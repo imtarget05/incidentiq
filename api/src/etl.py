@@ -32,6 +32,21 @@ async def _db_all(stmt: Any) -> list[Any]:
     return _rows(res)
 
 
+def _changes(result: Any) -> int | None:
+    meta = result.get("meta") if isinstance(result, dict) else getattr(result, "meta", None)
+    value = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+    return int(value) if value is not None else None
+
+
+async def _document_is_current(env: Any, document_id: str, tenant_id: str,
+                               version: int) -> bool:
+    row = await env.DB.prepare(
+        "SELECT id, version, status FROM documents "
+        "WHERE id = ? AND tenant_id = ? AND version = ? AND status != 'deleting'"
+    ).bind(document_id, tenant_id, version).first()
+    return row is not None
+
+
 MAX_RETRIES = 3
 
 
@@ -90,7 +105,8 @@ async def embed_texts(env: Any, texts: list[str]) -> list[list[float] | None]:
     return [None] * len(texts)
 
 
-async def _delete_vectors_for_document(env: Any, document_id: str, tenant_id: str) -> list[str]:
+async def _delete_vectors_for_document(env: Any, document_id: str, tenant_id: str,
+                                       version: int) -> list[str]:
     """Delete existing vectors before a reindex, propagating failures for retry.
 
     Returns the list of vector ids that were requested for deletion.
@@ -98,8 +114,8 @@ async def _delete_vectors_for_document(env: Any, document_id: str, tenant_id: st
     vector_ids: list[str] = []
     try:
         rows = await _db_all(env.DB.prepare(
-            "SELECT vector_id FROM chunks WHERE document_id = ? AND tenant_id = ?"
-        ).bind(document_id, tenant_id))
+            "SELECT vector_id FROM chunks WHERE document_id = ? AND tenant_id = ? AND version < ?"
+        ).bind(document_id, tenant_id, version))
     except Exception as exc:
         raise RuntimeError("Could not load existing document vectors") from exc
     for r in rows or []:
@@ -124,6 +140,29 @@ async def _delete_vectors_for_document(env: Any, document_id: str, tenant_id: st
     return vector_ids
 
 
+async def _cleanup_generation(env: Any, document_id: str, tenant_id: str,
+                              version: int, vector_ids: list[str] | None = None) -> None:
+    ids = list(vector_ids or [])
+    if not ids:
+        rows = await _db_all(env.DB.prepare(
+            "SELECT vector_id FROM chunks WHERE document_id = ? AND tenant_id = ? AND version = ?"
+        ).bind(document_id, tenant_id, version))
+        ids = [
+            row.get("vector_id") if isinstance(row, dict) else row[0]
+            for row in rows
+            if (row.get("vector_id") if isinstance(row, dict) else row[0])
+        ]
+    if ids:
+        delete_by_ids = getattr(env.VECTORIZE_INDEX, "deleteByIds", None)
+        if delete_by_ids is not None:
+            await delete_by_ids(ids)
+        else:
+            await env.VECTORIZE_INDEX.delete(ids=ids)
+    await env.DB.prepare(
+        "DELETE FROM chunks WHERE document_id = ? AND tenant_id = ? AND version = ?"
+    ).bind(document_id, tenant_id, version).run()
+
+
 async def process_document(env: Any, document_id: str, tenant_id: str,
                            content: str, filename: str,
                            version: int = 1, attempt: int = 0,
@@ -132,9 +171,19 @@ async def process_document(env: Any, document_id: str, tenant_id: str,
 
     Returns a status dict: {"status": "ok"|"retry"|"dlq", "chunks": n}.
     """
+    try:
+        if not await _document_is_current(env, document_id, tenant_id, version):
+            return {"status": "stale", "chunks": 0}
+    except Exception:
+        return {
+            "status": "retry" if attempt < MAX_RETRIES else "dlq",
+            "chunks": 0,
+            "reason": "generation_check_failed",
+        }
+
     if reindex:
         try:
-            await _delete_vectors_for_document(env, document_id, tenant_id)
+            await _delete_vectors_for_document(env, document_id, tenant_id, version)
         except Exception:
             return {
                 "status": "retry" if attempt < MAX_RETRIES else "dlq",
@@ -145,12 +194,18 @@ async def process_document(env: Any, document_id: str, tenant_id: str,
     chunks = chunk_text(content)
     if not chunks:
         try:
-            await env.DB.prepare(
-                "UPDATE documents SET status = 'processed', processed_at = ?, error = NULL, version = ? "
-                "WHERE id = ? AND tenant_id = ?"
-            ).bind(int(__import__("time").time() * 1000), version, document_id, tenant_id).run()
+            updated = await env.DB.prepare(
+                "UPDATE documents SET status = 'processed', processed_at = ?, error = NULL "
+                "WHERE id = ? AND tenant_id = ? AND version = ? AND status != 'deleting'"
+            ).bind(int(__import__("time").time() * 1000), document_id, tenant_id, version).run()
         except Exception:
-            pass
+            return {
+                "status": "retry" if attempt < MAX_RETRIES else "dlq",
+                "chunks": 0,
+                "reason": "document_status_update_failed",
+            }
+        if _changes(updated) == 0:
+            return {"status": "stale", "chunks": 0}
         return {"status": "ok", "chunks": 0}
 
     # DR-drill failure injection: when the deployment sets ETL_TEST_FAIL_EMBEDDING,
@@ -166,6 +221,16 @@ async def process_document(env: Any, document_id: str, tenant_id: str,
             "status": "retry" if attempt < MAX_RETRIES else "dlq",
             "chunks": 0,
             "reason": reason,
+        }
+
+    try:
+        if not await _document_is_current(env, document_id, tenant_id, version):
+            return {"status": "stale", "chunks": 0}
+    except Exception:
+        return {
+            "status": "retry" if attempt < MAX_RETRIES else "dlq",
+            "chunks": 0,
+            "reason": "generation_check_failed",
         }
 
     # Build Vectorize points with versioned ids.
@@ -196,23 +261,57 @@ async def process_document(env: Any, document_id: str, tenant_id: str,
                 return {"status": "retry", "chunks": 0, "reason": str(exc)}
             return {"status": "dlq", "chunks": 0, "reason": str(exc)}
 
+    try:
+        if not await _document_is_current(env, document_id, tenant_id, version):
+            await _cleanup_generation(
+                env, document_id, tenant_id, version,
+                [point["id"] for point in points],
+            )
+            return {"status": "stale", "chunks": 0}
+    except Exception:
+        return {
+            "status": "retry" if attempt < MAX_RETRIES else "dlq",
+            "chunks": len(points),
+            "reason": "generation_check_failed",
+        }
+
     # Persist chunk metadata to D1 and mark document processed.
     try:
         for row in db_rows:
             await env.DB.prepare(
                 "INSERT INTO chunks (id, document_id, tenant_id, content, vector_id, version, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "SELECT ?, ?, ?, ?, ?, ?, ? WHERE EXISTS ("
+                "SELECT 1 FROM documents WHERE id = ? AND tenant_id = ? AND version = ? AND status != 'deleting') "
                 "ON CONFLICT(id) DO UPDATE SET content = excluded.content, "
-                "vector_id = excluded.vector_id, version = excluded.version, created_at = excluded.created_at"
-            ).bind(*row, int(__import__("time").time() * 1000)).run()
-        await env.DB.prepare(
-            "UPDATE documents SET status = 'processed', processed_at = ?, error = NULL, version = ? "
-            "WHERE id = ? AND tenant_id = ?"
-        ).bind(int(__import__("time").time() * 1000), version, document_id, tenant_id).run()
+                "vector_id = excluded.vector_id, version = excluded.version, created_at = excluded.created_at "
+                "WHERE EXISTS (SELECT 1 FROM documents WHERE id = ? AND tenant_id = ? "
+                "AND version = ? AND status != 'deleting')"
+            ).bind(
+                *row, int(__import__("time").time() * 1000),
+                document_id, tenant_id, version, document_id, tenant_id, version,
+            ).run()
+        updated = await env.DB.prepare(
+            "UPDATE documents SET status = 'processed', processed_at = ?, error = NULL "
+            "WHERE id = ? AND tenant_id = ? AND version = ? AND status != 'deleting'"
+        ).bind(int(__import__("time").time() * 1000), document_id, tenant_id, version).run()
     except Exception as exc:
         if attempt < MAX_RETRIES:
             return {"status": "retry", "chunks": len(points), "reason": str(exc)}
         return {"status": "dlq", "chunks": len(points), "reason": str(exc)}
+
+    if _changes(updated) == 0:
+        try:
+            await _cleanup_generation(
+                env, document_id, tenant_id, version,
+                [point["id"] for point in points],
+            )
+        except Exception:
+            return {
+                "status": "retry" if attempt < MAX_RETRIES else "dlq",
+                "chunks": 0,
+                "reason": "stale_generation_cleanup_failed",
+            }
+        return {"status": "stale", "chunks": 0}
 
     return {"status": "ok", "chunks": len(points)}
 
@@ -233,7 +332,7 @@ async def handle_queue_message(env: Any, message: Any) -> None:
     document_id = payload.get("document_id")
     tenant_id = payload.get("tenant_id")
     attempt = int(payload.get("attempt", 0))
-    version = int(payload.get("version", 1))
+    requested_version = payload.get("version")
     reindex = bool(payload.get("reindex", False))
 
     # Fetch document content from D1.
@@ -253,12 +352,29 @@ async def handle_queue_message(env: Any, message: Any) -> None:
     content = row[2] if not isinstance(row, dict) else row["content"]
     filename = row[3] if not isinstance(row, dict) else row["filename"]
     row_version = row[5] if not isinstance(row, dict) else row.get("version", 1)
-    version = int(row_version) if version is None else int(version)
+    row_status = row[4] if not isinstance(row, dict) else row.get("status")
+    current_version = int(row_version)
+    if row_status == "deleting":
+        message.ack()
+        return
+    version = current_version if requested_version is None else int(requested_version)
+    if version != current_version:
+        try:
+            await _cleanup_generation(env, document_id, tenant_id, version)
+        except Exception:
+            await _retry_message(message)
+            return
+        message.ack()
+        return
 
     result = await process_document(env, document_id, tenant_id, content, filename,
                                     version=version, attempt=attempt, reindex=reindex)
 
     if result["status"] == "ok":
+        message.ack()
+        return
+
+    if result["status"] == "stale":
         message.ack()
         return
 
@@ -282,8 +398,9 @@ async def handle_queue_message(env: Any, message: Any) -> None:
     # Dead-letter: mark document failed and send to DLQ.
     try:
         await env.DB.prepare(
-            "UPDATE documents SET status = 'failed', error = ? WHERE id = ? AND tenant_id = ?"
-        ).bind(result.get("reason", "etl_failed")[:500], document_id, tenant_id).run()
+            "UPDATE documents SET status = 'failed', error = ? "
+            "WHERE id = ? AND tenant_id = ? AND version = ? AND status != 'deleting'"
+        ).bind(result.get("reason", "etl_failed")[:500], document_id, tenant_id, version).run()
     except Exception:
         await _retry_message(message)
         return

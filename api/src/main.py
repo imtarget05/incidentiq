@@ -65,6 +65,12 @@ def _rows(result: Any) -> list[Any]:
     return list(result or [])
 
 
+def _changes(result: Any) -> int | None:
+    meta = result.get("meta") if isinstance(result, dict) else getattr(result, "meta", None)
+    value = meta.get("changes") if isinstance(meta, dict) else getattr(meta, "changes", None)
+    return int(value) if value is not None else None
+
+
 async def _db_all(stmt: Any) -> list[Any]:
     res = stmt.all()
     if inspect.isawaitable(res):
@@ -662,22 +668,25 @@ async def update_document(document_id: str, request: Request,
     current_version = _row_col(row, "version", 2)
     new_version = int(current_version) + 1
     now = _now_ms()
+    generation_advanced = False
     try:
-        await _drop_document_vectors(env, document_id, tenant_id)
-    except Exception:
-        return _json_error(503, "vector_cleanup_failed", "Document index cleanup failed; update was not applied")
-    try:
-        await env.DB.prepare(
+        updated = await env.DB.prepare(
             "UPDATE documents SET content = ?, filename = COALESCE(?, filename), version = ?, "
             "status = 'uploaded', processed_at = NULL, error = NULL, uploaded_at = ? "
-            "WHERE id = ? AND tenant_id = ?"
-        ).bind(text, filename, new_version, now, document_id, tenant_id).run()
+            "WHERE id = ? AND tenant_id = ? AND version = ?"
+        ).bind(text, filename, new_version, now, document_id, tenant_id, current_version).run()
+        if _changes(updated) == 0:
+            return _json_error(409, "stale_version", "Document changed; retry with the latest version")
+        generation_advanced = True
+        await _drop_document_vectors(env, document_id, tenant_id)
         await env.DB.prepare(
             "DELETE FROM chunks WHERE document_id = ? AND tenant_id = ?"
         ).bind(document_id, tenant_id).run()
         await _audit(env, tenant_id, tenant_id, "document.update", document_id,
                      {"version": new_version, "filename": filename})
     except Exception as exc:
+        if generation_advanced:
+            return _json_error(503, "vector_cleanup_failed", "Document updated but index cleanup failed; retry the update")
         return _json_error(500, "db_update_failed", str(exc))
     result = await _dispatch_etl(env, document_id, tenant_id, text,
                                  filename or "document.txt",
@@ -694,7 +703,7 @@ async def delete_document(document_id: str, request: Request,
     workspace_id = ctx["workspace_id"]
     try:
         row = await env.DB.prepare(
-            "SELECT id, tenant_id FROM documents WHERE id = ? AND tenant_id = ?"
+            "SELECT id, tenant_id, version FROM documents WHERE id = ? AND tenant_id = ?"
         ).bind(document_id, tenant_id).first()
     except Exception as exc:
         return _json_error(500, "db_query_failed", str(exc))
@@ -702,20 +711,29 @@ async def delete_document(document_id: str, request: Request,
         return JSONResponse({"error": {"code": "not_found", "message": "document not found"}}, status_code=404)
     if await _get_workspace_for_tenant(env, tenant_id, workspace_id) is None:
         return JSONResponse({"error": {"code": "forbidden", "message": "document not in workspace"}}, status_code=403)
+    generation_advanced = False
     try:
+        current_version = int(_row_col(row, "version", 2))
+        deleting_version = current_version + 1
+        marked = await env.DB.prepare(
+            "UPDATE documents SET version = ?, status = 'deleting', processed_at = NULL "
+            "WHERE id = ? AND tenant_id = ? AND version = ?"
+        ).bind(deleting_version, document_id, tenant_id, current_version).run()
+        if _changes(marked) == 0:
+            return _json_error(409, "stale_version", "Document changed; retry the delete")
+        generation_advanced = True
         vector_ids = await _drop_document_vectors(env, document_id, tenant_id)
-    except Exception:
-        return _json_error(503, "vector_cleanup_failed", "Document index cleanup failed; delete was not applied")
-    try:
         await env.DB.prepare(
             "DELETE FROM chunks WHERE document_id = ? AND tenant_id = ?"
         ).bind(document_id, tenant_id).run()
         await env.DB.prepare(
-            "DELETE FROM documents WHERE id = ? AND tenant_id = ?"
-        ).bind(document_id, tenant_id).run()
+            "DELETE FROM documents WHERE id = ? AND tenant_id = ? AND version = ?"
+        ).bind(document_id, tenant_id, deleting_version).run()
         await _audit(env, tenant_id, tenant_id, "document.delete", document_id,
                      {"vector_ids": vector_ids})
     except Exception as exc:
+        if generation_advanced:
+            return _json_error(503, "delete_incomplete", "Document deletion is pending cleanup; retry the delete")
         return _json_error(500, "db_delete_failed", str(exc))
     return JSONResponse({"status": "deleted", "document_id": document_id})
 
@@ -736,24 +754,32 @@ async def reindex_document(document_id: str, request: Request,
         return JSONResponse({"error": {"code": "not_found", "message": "document not found"}}, status_code=404)
     if await _get_workspace_for_tenant(env, tenant_id, workspace_id) is None:
         return JSONResponse({"error": {"code": "forbidden", "message": "document not in workspace"}}, status_code=403)
+    current_version = int(_row_col(row, "version", 4))
+    new_version = current_version + 1
+    generation_advanced = False
     try:
+        bumped = await env.DB.prepare(
+            "UPDATE documents SET version = ?, status = 'uploaded', processed_at = NULL, error = NULL "
+            "WHERE id = ? AND tenant_id = ? AND version = ?"
+        ).bind(new_version, document_id, tenant_id, current_version).run()
+        if _changes(bumped) == 0:
+            return _json_error(409, "stale_version", "Document changed; retry the reindex")
+        generation_advanced = True
         await _drop_document_vectors(env, document_id, tenant_id)
-    except Exception as _e:
-        return _json_error(503, "vector_cleanup_failed", "Document index cleanup failed; reindex was not applied")
-    try:
         await env.DB.prepare(
             "DELETE FROM chunks WHERE document_id = ? AND tenant_id = ?"
         ).bind(document_id, tenant_id).run()
-        current_version = _row_col(row, "version", 4)
         await _audit(env, tenant_id, tenant_id, "document.reindex", document_id,
-                     {"version": current_version})
+                     {"version": new_version})
     except Exception as exc:
+        if generation_advanced:
+            return _json_error(503, "vector_cleanup_failed", "Reindex generation advanced but cleanup failed; retry the reindex")
         return _json_error(500, "db_delete_failed", str(exc))
     result = await _dispatch_etl(
         env, document_id, tenant_id,
         _row_col(row, "content", 2) or "",
         _row_col(row, "filename", 3) or "document.txt",
-        version=current_version, reindex=True,
+        version=new_version, reindex=True,
     )
     return JSONResponse({"status": "reindexed", "document_id": document_id,
                          "etl": result.get("status")})

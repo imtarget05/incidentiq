@@ -20,6 +20,7 @@ class FakeVectorize:
         self.fail = fail
         self.fail_delete = fail_delete
         self.upserted = []
+        self.deleted = []
 
     async def upsert(self, points):
         if self.fail:
@@ -33,6 +34,7 @@ class FakeVectorize:
     async def delete(self, ids=None):
         if self.fail_delete:
             raise RuntimeError("vectorize delete unavailable")
+        self.deleted.extend(ids or [])
         return SimpleNamespace()
 
 
@@ -101,6 +103,11 @@ class FakeStatement:
         p = self._params
         if "JOIN api_keys" in sql:
             return {"id": "t1", "name": "Tenant One", "key_hash": self.db.key_hash}
+        if "SELECT id, version, status FROM documents" in sql:
+            doc = self.db.documents.get(p[0])
+            if doc and doc["tenant_id"] == p[1] and doc["version"] == p[2] and doc["status"] != "deleting":
+                return {"id": doc["id"], "version": doc["version"], "status": doc["status"]}
+            return None
         if "idempotency_key" in sql:
             for doc in self.db.documents.values():
                 if doc["idempotency_key"] == p[0] and doc["tenant_id"] == p[1]:
@@ -134,20 +141,34 @@ class FakeStatement:
                 if self.db.fail_on_chunk_write == 0:
                     self.db.fail_on_chunk_write = None
                     raise RuntimeError("simulated partial D1 write")
+            document = self.db.documents.get(p[1])
+            if (document is None or document["tenant_id"] != p[2]
+                    or document["version"] != p[5] or document["status"] == "deleting"):
+                return SimpleNamespace(meta=SimpleNamespace(changes=0))
             self.db.chunks[p[0]] = {
                 "id": p[0], "document_id": p[1], "tenant_id": p[2],
                 "content": p[3], "vector_id": p[4], "version": p[5],
             }
         elif "status = 'processed'" in self.sql:
-            doc = self.db.documents.get(p[2])
-            if doc:
+            doc = self.db.documents.get(p[1])
+            if doc and doc["tenant_id"] == p[2] and doc["version"] == p[3]:
                 doc["status"] = "processed"
-                doc["version"] = p[1]
+                doc["processed_at"] = p[0]
+                doc["error"] = None
+                return SimpleNamespace(meta=SimpleNamespace(changes=1))
+            return SimpleNamespace(meta=SimpleNamespace(changes=0))
         elif "status = 'failed'" in self.sql:
             doc = self.db.documents.get(p[1])
-            if doc:
+            if doc and doc["tenant_id"] == p[2] and doc["version"] == p[3]:
                 doc["status"] = "failed"
                 doc["error"] = p[0]
+        elif "DELETE FROM chunks" in self.sql:
+            document_id, tenant_id, version = p
+            for chunk_id, chunk in list(self.db.chunks.items()):
+                if (chunk["document_id"] == document_id
+                        and chunk["tenant_id"] == tenant_id
+                        and chunk["version"] == version):
+                    del self.db.chunks[chunk_id]
         elif "INSERT INTO audit_logs" in self.sql:
             self.db.audit.append(p)
         return SimpleNamespace()
@@ -241,6 +262,102 @@ def test_consumer_acks_and_processes():
     assert len(env.DB.chunks) == 1
 
 
+def test_queue_acks_out_of_order_generation_without_processing():
+    env = make_env(main._sha256_hex("sk-test12345678"), mode="queue")
+    env.DB.documents["d1"] = {
+        "id": "d1", "tenant_id": "t1", "filename": "runbook.md",
+        "content": "new generation", "status": "uploaded", "version": 2,
+    }
+    message = FakeMessage({"job": "etl.process", "document_id": "d1",
+                           "tenant_id": "t1", "version": 1})
+
+    asyncio.run(etl.handle_queue_message(env, message))
+
+    assert message.acked is True
+    assert env.ai.calls == []
+    assert env.VECTORIZE_INDEX.upserted == []
+    assert env.DB.documents["d1"]["status"] == "uploaded"
+
+
+def test_generation_change_during_embedding_prevents_vector_upsert(monkeypatch):
+    env = make_env(main._sha256_hex("sk-test12345678"), mode="queue")
+    env.DB.documents["d1"] = {
+        "id": "d1", "tenant_id": "t1", "filename": "runbook.md",
+        "content": "generation one", "status": "uploaded", "version": 1,
+    }
+
+    async def embedding_supersedes_job(_env, texts):
+        env.DB.documents["d1"]["version"] = 2
+        return [[0.1] * 1024 for _ in texts]
+
+    monkeypatch.setattr(etl, "embed_texts", embedding_supersedes_job)
+    message = FakeMessage({"job": "etl.process", "document_id": "d1",
+                           "tenant_id": "t1", "version": 1})
+
+    asyncio.run(etl.handle_queue_message(env, message))
+
+    assert message.acked is True
+    assert env.VECTORIZE_INDEX.upserted == []
+    assert env.DB.documents["d1"]["status"] == "uploaded"
+
+
+def test_document_deleted_during_vector_upsert_cleans_stale_points():
+    env = make_env(main._sha256_hex("sk-test12345678"), mode="queue")
+    env.DB.documents["d1"] = {
+        "id": "d1", "tenant_id": "t1", "filename": "runbook.md",
+        "content": "generation one", "status": "uploaded", "version": 1,
+    }
+    vectorize = env.VECTORIZE_INDEX
+
+    async def upsert_then_delete(points):
+        vectorize.upserted = list(points)
+        env.DB.documents.pop("d1")
+        return SimpleNamespace()
+
+    vectorize.upsert = upsert_then_delete
+    message = FakeMessage({"job": "etl.process", "document_id": "d1",
+                           "tenant_id": "t1", "version": 1})
+
+    asyncio.run(etl.handle_queue_message(env, message))
+
+    assert message.acked is True
+    assert [point["id"] for point in vectorize.upserted] == vectorize.deleted
+    assert env.DB.chunks == {}
+
+
+def test_generation_change_during_chunk_writes_cleans_stale_points_and_rows(monkeypatch):
+    env = make_env(main._sha256_hex("sk-test12345678"), mode="inline")
+    env.DB.documents["d1"] = {
+        "id": "d1", "tenant_id": "t1", "filename": "runbook.md",
+        "content": "", "status": "uploaded", "version": 1,
+    }
+    original_run = FakeStatement.run
+    chunk_writes = 0
+
+    async def supersede_after_first_chunk(statement):
+        nonlocal chunk_writes
+        result = await original_run(statement)
+        if "INSERT INTO chunks" in statement.sql:
+            chunk_writes += 1
+            if chunk_writes == 1:
+                env.DB.documents["d1"]["version"] = 2
+        return result
+
+    monkeypatch.setattr(FakeStatement, "run", supersede_after_first_chunk)
+    content = "a" * 799 + " " + "b" * 799
+    result = asyncio.run(etl.process_document(
+        env, "d1", "t1", content, "runbook.md", version=1,
+    ))
+
+    point_ids = [point["id"] for point in env.VECTORIZE_INDEX.upserted]
+    assert result["status"] == "stale"
+    assert env.DB.documents["d1"]["version"] == 2
+    assert env.DB.documents["d1"]["status"] == "uploaded"
+    assert env.DB.chunks == {}
+    assert len(point_ids) == 2
+    assert env.VECTORIZE_INDEX.deleted == point_ids
+
+
 def test_embedding_failure_never_marks_document_processed(monkeypatch):
     env = make_env(main._sha256_hex("sk-test12345678"), mode="inline")
     env.DB.documents["d1"] = {
@@ -264,6 +381,10 @@ def test_embedding_failure_never_marks_document_processed(monkeypatch):
 def test_reindex_does_not_upsert_when_old_vector_cleanup_fails():
     env = make_env(main._sha256_hex("sk-test12345678"), mode="inline")
     env.VECTORIZE_INDEX.fail_delete = True
+    env.DB.documents["d1"] = {
+        "id": "d1", "tenant_id": "t1", "filename": "runbook.md",
+        "content": "new content", "status": "uploaded", "version": 2,
+    }
     env.DB.chunks["old"] = {
         "id": "old", "document_id": "d1", "tenant_id": "t1",
         "content": "old version", "vector_id": "old-vector", "version": 1,

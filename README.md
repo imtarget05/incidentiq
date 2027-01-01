@@ -35,6 +35,12 @@ flowchart TD
 
 Uploads persist metadata and document text, then run embedding and indexing in inline mode by default; a queue consumer is available for queue mode. Incident queries retrieve context from the configured lexical and vector stores before generating a response. D1 and Vectorize are separate systems, so partial writes can leave metadata and vectors inconsistent; recovery and reindexing need explicit operational validation.
 
+### Document generation fencing
+
+Queued ETL jobs carry a document version. The worker checks that version before embedding, before vector upsert, and again while writing chunk metadata and the processed status. Vector IDs include the document version, and a stale job removes only its own generation. This does not make D1 and Vectorize transactional: a failed Vectorize delete or a process crash can still require retry or reconciliation.
+
+The local fake-backed regression suite includes out-of-order jobs, edits during embedding, deletion during vector upsert, and a version change during multi-chunk D1 writes. These tests establish the worker's conditional-write behavior against deterministic fakes, not live D1/Vectorize consistency.
+
 The TypeScript endpoint exposes tools that call the API. MCP bearer credentials are tenant API keys: the endpoint verifies the key hash against D1, binds the authenticated key to one tenant, and rejects tool arguments that request a different tenant. Calls forwarded to the API use that same tenant key. Tools include writes such as document upload and question/incident operations, so the endpoint is not read-only.
 
 ## Design decisions and trade-offs
@@ -43,7 +49,7 @@ The TypeScript endpoint exposes tools that call the API. MCP bearer credentials 
 |---|---|---|
 | Hybrid lexical and vector retrieval | Supports exact terms and semantic matches across operational documents | Ranking and relevance need a representative, live evaluation set; fake-backed harness results do not validate user-facing quality |
 | Inline ETL by default, queue mode available | Inline is simpler to run; queue processing can decouple ingestion work | Inline work affects request duration; queue retries, acknowledgement and dead-letter behavior need failure testing |
-| D1 metadata plus Vectorize index | Uses managed storage that fits the Workers target | No cross-store transaction; failed embedding/index writes need reconciliation. ETL now reports incomplete embeddings as retry/DLQ work rather than marking the document processed |
+| D1 metadata plus Vectorize index | Uses managed storage that fits the Workers target | No cross-store transaction; generation fencing prevents stale jobs from publishing current state, but cleanup/reconciliation can still fail. Incomplete embeddings are retry/DLQ work, not successful processing |
 | Python API plus separate TypeScript tool adapter | Allows API and tool protocols to evolve independently | Two auth/configuration boundaries increase the chance of inconsistent identity and authorization rules |
 
 ## Repository map
@@ -81,3 +87,5 @@ Follow the component instructions in `api/`, `mcp/` and `web/`. The API tests an
 ## Ownership and interview discussion
 
 This README describes the implementation present in the repository and does not assign individual authorship without project-specific contribution evidence. Interview topics include retrieval fallbacks, consistency between D1 and Vectorize, inline versus queued ETL, tenant principal binding in tool calls, and how to design a representative RAG evaluation set.
+
+This feature branch adds generation-fenced ETL writes. See [the case study](docs/CASE_STUDY.md), [interview notes](docs/INTERVIEW.md), and [handoff](docs/HANDOFF.md) for source-to-test mapping and verified limits.

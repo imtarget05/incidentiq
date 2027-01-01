@@ -1,0 +1,92 @@
+FF                                                                       [100%]
+=================================== FAILURES ===================================
+_________ test_question_uses_only_current_processed_generation_matches _________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10d29a650>
+
+    def test_question_uses_only_current_processed_generation_matches(monkeypatch):
+        env, client, headers = _question_env(monkeypatch, [
+            {"id": "current-v2-0", "score": 0.99, "metadata": {
+                "document_id": "current", "chunk_id": "current-v2-0",
+                "content": "Current approved runbook", "tenant_id": "t1",
+            }},
+            {"id": "old-v1-0", "score": 0.98, "metadata": {
+                "document_id": "old", "chunk_id": "old-v1-0",
+                "content": "Stale previous-generation content", "tenant_id": "t1",
+            }},
+            {"id": "pending-v1-0", "score": 0.97, "metadata": {
+                "document_id": "pending", "chunk_id": "pending-v1-0",
+                "content": "Uncommitted content", "tenant_id": "t1",
+            }},
+            {"id": "orphan-v1-0", "score": 0.96, "metadata": {
+                "document_id": "orphan", "chunk_id": "orphan-v1-0",
+                "content": "Vectorize-only orphan", "tenant_id": "t1",
+            }},
+        ])
+        env.DB.documents = {
+            "current": {"id": "current", "tenant_id": "t1", "status": "processed", "version": 2},
+            "old": {"id": "old", "tenant_id": "t1", "status": "processed", "version": 2},
+            "pending": {"id": "pending", "tenant_id": "t1", "status": "uploaded", "version": 1},
+        }
+        env.DB.chunks = {
+            "current-v2-0": {"document_id": "current", "tenant_id": "t1", "version": 2, "vector_id": "current-v2-0"},
+            "old-v1-0": {"document_id": "old", "tenant_id": "t1", "version": 1, "vector_id": "old-v1-0"},
+            "pending-v1-0": {"document_id": "pending", "tenant_id": "t1", "version": 1, "vector_id": "pending-v1-0"},
+        }
+    
+        response = client.post(
+            "/api/v1/question",
+            json={"question": "What is the current procedure?"},
+            headers=headers,
+        )
+    
+        assert response.status_code == 200
+        llm_prompt = env.ai.calls[-1][1]["messages"][1]["content"]
+        assert "Current approved runbook" in llm_prompt
+>       assert "Stale previous-generation content" not in llm_prompt
+E       AssertionError: assert 'Stale previ...tion content' not in 'Context:\n[...t procedure?'
+E         
+E         'Stale previous-generation content' is contained here:
+E           Context:
+E           [1] Current approved runbook
+E           [2] Stale previous-generation content
+E           [3] Uncommitted content
+E           [4] Vectorize-only orphan
+E           
+E           Question: What is the current procedure?
+
+tests/api/test_main.py:315: AssertionError
+----------------------------- Captured stdout call -----------------------------
+{"ts": 1798820083692, "event": "request", "request_id": "38918a2f-c22c-4a56-a9e4-88a9200afc65", "tenant_id": "t1", "method": "POST", "path": "/api/v1/question", "status": 200, "latency_ms": 5}
+___________ test_question_fails_closed_when_generation_lookup_fails ____________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x10d9709d0>
+
+    def test_question_fails_closed_when_generation_lookup_fails(monkeypatch):
+        env, client, headers = _question_env(monkeypatch, [{
+            "id": "possibly-stale-v1-0", "score": 0.99, "metadata": {
+                "document_id": "doc", "chunk_id": "possibly-stale-v1-0",
+                "content": "Must not reach the model", "tenant_id": "t1",
+            },
+        }])
+        env.DB.fail_generation_lookup = True
+    
+        response = client.post(
+            "/api/v1/question",
+            json={"question": "What is safe to use?"},
+            headers=headers,
+        )
+    
+>       assert response.status_code == 503
+E       assert 200 == 503
+E        +  where 200 = <Response [200 OK]>.status_code
+
+tests/api/test_main.py:335: AssertionError
+----------------------------- Captured stdout call -----------------------------
+{"ts": 1798820083763, "event": "request", "request_id": "71794e10-c61f-4488-b889-b4e7a58c5168", "tenant_id": "t1", "method": "POST", "path": "/api/v1/question", "status": 200, "latency_ms": 1}
+=========================== short test summary info ============================
+FAILED tests/api/test_main.py::test_question_uses_only_current_processed_generation_matches
+FAILED tests/api/test_main.py::test_question_fails_closed_when_generation_lookup_fails
+2 failed, 6 deselected in 0.59s
+
+EXPECTED_RED_EXIT_STATUS=1

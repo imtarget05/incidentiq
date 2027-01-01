@@ -14,6 +14,8 @@ class FakeDB:
     def __init__(self, tenant_hash):
         self.tenant_hash = tenant_hash
         self.documents = {}
+        self.chunks = {}
+        self.fail_generation_lookup = False
         self.audit = []
         self.executed = []
         self.tenants = {}
@@ -70,6 +72,20 @@ class FakeStatement:
         return None
 
     async def all(self):
+        if "FROM chunks c INNER JOIN documents d" in self.sql:
+            if self.db.fail_generation_lookup:
+                raise RuntimeError("simulated D1 generation lookup failure")
+            tenant_id, *vector_ids = self._params
+            allowed = set(vector_ids)
+            return [
+                {"vector_id": chunk["vector_id"]}
+                for chunk in self.db.chunks.values()
+                if chunk["vector_id"] in allowed
+                and chunk["tenant_id"] == tenant_id
+                and self.db.documents.get(chunk["document_id"], {}).get("tenant_id") == tenant_id
+                and self.db.documents.get(chunk["document_id"], {}).get("status") == "processed"
+                and self.db.documents[chunk["document_id"]].get("version") == chunk["version"]
+            ]
         if "workspace_members" in self.sql:
             return [("ws1", "Workspace", 1, "investigator", 1)]
         return []
@@ -94,10 +110,14 @@ class FakeStatement:
 class FakeVectorize:
     def __init__(self):
         self.upserted = []
+        self.matches = []
 
     async def upsert(self, points):
         self.upserted = points
         return SimpleNamespace()
+
+    async def query(self, _vector, _options):
+        return {"matches": self.matches}
 
 
 class FakeQueue:
@@ -237,3 +257,81 @@ def test_ask_question(monkeypatch):
 
     r3 = client.post("/api/v1/question", json={"question": ""}, headers=h)
     assert r3.status_code == 400
+
+
+def _question_env(monkeypatch, matches):
+    key_hash = main._sha256_hex("sk-test12345678")
+    env = make_env(key_hash)
+    env.DB.tenants = {
+        "t1": {
+            "id": "t1", "name": "T", "is_active": 1,
+            "api_keys": [{"key_prefix": "sk-test1", "key_hash": key_hash, "is_active": 1}],
+        }
+    }
+    env.VECTORIZE_INDEX.matches = matches
+    _set_env(monkeypatch, env)
+    return env, TestClient(main.app), _headers(env, idem="generation-check")
+
+
+def test_question_uses_only_current_processed_generation_matches(monkeypatch):
+    env, client, headers = _question_env(monkeypatch, [
+        {"id": "current-v2-0", "score": 0.99, "metadata": {
+            "document_id": "current", "chunk_id": "current-v2-0",
+            "content": "Current approved runbook", "tenant_id": "t1",
+        }},
+        {"id": "old-v1-0", "score": 0.98, "metadata": {
+            "document_id": "old", "chunk_id": "old-v1-0",
+            "content": "Stale previous-generation content", "tenant_id": "t1",
+        }},
+        {"id": "pending-v1-0", "score": 0.97, "metadata": {
+            "document_id": "pending", "chunk_id": "pending-v1-0",
+            "content": "Uncommitted content", "tenant_id": "t1",
+        }},
+        {"id": "orphan-v1-0", "score": 0.96, "metadata": {
+            "document_id": "orphan", "chunk_id": "orphan-v1-0",
+            "content": "Vectorize-only orphan", "tenant_id": "t1",
+        }},
+    ])
+    env.DB.documents = {
+        "current": {"id": "current", "tenant_id": "t1", "status": "processed", "version": 2},
+        "old": {"id": "old", "tenant_id": "t1", "status": "processed", "version": 2},
+        "pending": {"id": "pending", "tenant_id": "t1", "status": "uploaded", "version": 1},
+    }
+    env.DB.chunks = {
+        "current-v2-0": {"document_id": "current", "tenant_id": "t1", "version": 2, "vector_id": "current-v2-0"},
+        "old-v1-0": {"document_id": "old", "tenant_id": "t1", "version": 1, "vector_id": "old-v1-0"},
+        "pending-v1-0": {"document_id": "pending", "tenant_id": "t1", "version": 1, "vector_id": "pending-v1-0"},
+    }
+
+    response = client.post(
+        "/api/v1/question",
+        json={"question": "What is the current procedure?"},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    llm_prompt = env.ai.calls[-1][1]["messages"][1]["content"]
+    assert "Current approved runbook" in llm_prompt
+    assert "Stale previous-generation content" not in llm_prompt
+    assert "Uncommitted content" not in llm_prompt
+    assert "Vectorize-only orphan" not in llm_prompt
+
+
+def test_question_fails_closed_when_generation_lookup_fails(monkeypatch):
+    env, client, headers = _question_env(monkeypatch, [{
+        "id": "possibly-stale-v1-0", "score": 0.99, "metadata": {
+            "document_id": "doc", "chunk_id": "possibly-stale-v1-0",
+            "content": "Must not reach the model", "tenant_id": "t1",
+        },
+    }])
+    env.DB.fail_generation_lookup = True
+
+    response = client.post(
+        "/api/v1/question",
+        json={"question": "What is safe to use?"},
+        headers=headers,
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "retrieval_verification_failed"
+    assert len(env.ai.calls) == 1

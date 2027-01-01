@@ -17,9 +17,14 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261110.1",
     "@vitest/coverage-v8": "^5.1.0",
-    "jsdom": "^26.1.0",
+    "jsdom": "^31.3.0",
     "typescript": "^5.0.0",
     "vitest": "^5.1.0",
-    "wrangler": "^4.159.0"
+    "wrangler": "^4.177.0"
+  },
+  "overrides": {
+    "miniflare": {
+      "ws": "8.23.4"
+    }
   }
 }

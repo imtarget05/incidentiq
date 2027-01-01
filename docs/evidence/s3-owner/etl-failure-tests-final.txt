@@ -1,0 +1,6 @@
+$ python3 -m pytest -q tests/api/test_etl_modes.py tests/api/test_etl_failure.py
+
+.....................                                                    [100%]
+21 passed in 12.47s
+
+EXIT_STATUS=0

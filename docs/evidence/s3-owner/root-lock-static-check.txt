@@ -1,0 +1,54 @@
+IncidentIQ offline root lockfile check
+source_head=bd3f928cea62631391ffba876a2532cac6fd4c22
+branch=feat/etl-generation-fencing
+
+$ python3 -m pytest -q tests/api/test_root_package_lock.py
+.....                                                                    [100%]
+5 passed in 0.03s
+
+Supplemental read-only Node check (no install or network):
+root=ai-knowledge-platform@1.0.0; lockfileVersion=3
+root_manifest_lock_sections=PASS; direct_packages=4/4
+repaired_lock_entries=PASS; vite=8.4.6; rolldown=1.6.0; lightningcss=1.33.0; optional_platform_entries=27
+root_npm_ci_workflow_steps=PASS; files=3
+npm_arborist_load_virtual=PASS; inventory_entries=260; offline=true; no_install=true
+
+--- exact-head follow-up 2027-01-02 ---
+head=bd3f928cea62631391ffba876a2532cac6fd4c22
+mode=isolated temporary copy; no package install; no network; no download
+
+$ npm ci --ignore-scripts --offline --dry-run
+exit=0
+result=lock graph accepted; 178 packages listed for a hypothetical clean install
+
+$ python3 -m pytest -q tests/api/test_root_package_lock.py
+.....                                                                    [100%]
+5 passed in 0.02s
+
+HEAD lock comparison:
+vite: MISSING -> 8.4.6
+rolldown: MISSING -> 1.6.0
+lightningcss: MISSING -> 1.33.0
+
+Boundary:
+The exact committed HEAD lock remains out of sync. The working lock repair is
+local and uncommitted. This offline dry-run proves the repaired lock graph is
+accepted, but it does not prove a new Actions run because no commit/push was
+performed. No live services or secrets were used.
+
+--- S8 committed exact-SHA gate 2027-01-02 ---
+topic_branch=feat/etl-generation-fencing
+committed_sha=888541feca2ecd2a78b28c14dfee13af2fd0dec4
+commit_scope=package-lock.json tests/api/test_root_package_lock.py
+
+$ python3 -m pytest -q tests/api/test_root_package_lock.py
+.....                                                                    [100%]
+5 passed in 0.01s
+
+$ git archive HEAD package.json package-lock.json | tar -x -C <isolated-copy>
+$ npm ci --ignore-scripts --offline --dry-run
+exit=0
+result=lock graph accepted; 178 packages listed
+
+hosted_ci=NOT RUN
+reason=committed SHA was not pushed; no push or hosted CI trigger was performed
